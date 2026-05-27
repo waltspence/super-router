@@ -28,6 +28,30 @@ OLLAMA_URL = os.environ.get("ROUTER_OLLAMA_URL", "http://localhost:11434/api/gen
 ROUTER_TASK_ENV_VAR = "ROUTER_TASK"
 GEMINI_CLI_PATH = os.environ.get("ROUTER_GEMINI_CLI", shutil.which("gemini") or "/opt/homebrew/bin/gemini")
 GEMINI_SYSTEM_SETTINGS_ENV_VAR = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+
+# DeepSeek / OpenAI-compatible API config
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = os.environ.get("ROUTER_DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+DEEPSEEK_CHAT_URL = f"{DEEPSEEK_BASE_URL}/chat/completions"
+
+# Auto-load from ~/.hermes/.env if running outside Hermes (key not set in env)
+if not DEEPSEEK_API_KEY:
+    _env_path = os.path.join(os.path.expanduser("~"), ".hermes", ".env")
+    if os.path.exists(_env_path):
+        with open(_env_path) as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line and not _line.startswith("#") and "=" in _line:
+                    _key, _, _val = _line.partition("=")
+                    _key = _key.strip()
+                    _val = _val.strip().strip('"').strip("'")
+                    if _key not in os.environ:
+                        os.environ[_key] = _val
+        DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
+        # Also re-read ROUTER_* vars that might have been in .env
+        for _var in list(os.environ.keys()):
+            if _var.startswith("ROUTER_") and _var not in os.environ:
+                pass  # already loaded above
 ROUTER_SKIP_WARMUP = os.environ.get("ROUTER_SKIP_WARMUP", "0").lower() in ("1", "true", "yes")
 #GEMINI_EXTENSION_NAME = os.environ.get("ROUTER_GEMINI_EXTENSION", "superpowers")
 PRO = "PRO"
@@ -348,8 +372,8 @@ DEFAULT_PRO_EXECUTION_TIMEOUT = 6000
 DEFAULT_FLASH_EXECUTION_TIMEOUT = 6000
 DEFAULT_PRO_FINALIZER_TIMEOUT = 6000
 DEFAULT_FLASH_FINALIZER_TIMEOUT = 6000
-DEFAULT_PRO_MODEL = "google-gemini-cli/gemini-3-pro-preview"
-DEFAULT_FLASH_MODEL = "google-gemini-cli/gemini-3-flash-preview"
+DEFAULT_PRO_MODEL = "deepseek/deepseek-v4-pro"
+DEFAULT_FLASH_MODEL = "deepseek/deepseek-v4-flash"
 DEFAULT_PLANNER_MODEL = DEFAULT_PRO_MODEL
 DEFAULT_JUDGE_MODEL = DEFAULT_FLASH_MODEL
 GEMINI_PREFLIGHT_RESULTS: Dict[str, str] = {}
@@ -1119,6 +1143,16 @@ def is_gemini_model(model: str) -> bool:
     return normalized in {"auto", "pro", "flash", "flash-lite"} or normalized.startswith("gemini-")
 
 
+def is_deepseek_model(model: str) -> bool:
+    """Detect DeepSeek or OpenAI-compatible API models."""
+    normalized = model.lower()
+    return (
+        normalized.startswith("deepseek/")
+        or normalized.startswith("deepseek-")
+        or "deepseek" in normalized
+    )
+
+
 def has_proxy_config() -> bool:
     return any(
         os.environ.get(name, "").strip()
@@ -1213,6 +1247,70 @@ def ollama_generate(
     text = str(data.get("response", "")).strip()
     if not text:
         raise RuntimeError(f"Ollama returned an empty response for model {model}")
+    return text
+
+
+def deepseek_generate(
+    model: str,
+    prompt: str,
+    *,
+    timeout: int = 60,
+    num_predict: int = 400,
+    temperature: float = 0.0,
+) -> str:
+    """Call DeepSeek or OpenAI-compatible chat completions API."""
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError("DEEPSEEK_API_KEY not set — cannot call DeepSeek API")
+
+    # Strip 'deepseek/' prefix if present
+    clean_model = model.removeprefix("deepseek/")
+
+    # DeepSeek max_tokens limit is 393,216; cap to 4096 for reasonable responses
+    safe_tokens = min(num_predict, 8192) if num_predict > 0 else 400
+
+    payload = {
+        "model": clean_model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+        "max_tokens": safe_tokens,
+        "stream": False,
+    }
+
+    request = urllib.request.Request(
+        DEEPSEEK_CHAT_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"DeepSeek HTTP {exc.code}: {body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Unable to reach DeepSeek at {DEEPSEEK_CHAT_URL}: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError(f"DeepSeek timed out after {timeout}s") from exc
+
+    if router_debug_enabled():
+        print(f"\n[DEBUG deepseek_generate] Model: {clean_model}, Timeout: {timeout}s")
+        print(f"  Response keys: {list(data.keys())}")
+        if "choices" in data and data["choices"]:
+            content = data["choices"][0].get("message", {}).get("content", "")
+            print(f"  Content length: {len(content)} chars")
+            print(f"  Content first 500 chars: {content[:500]}")
+
+    try:
+        text = data["choices"][0]["message"]["content"].strip()
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError(f"DeepSeek returned unexpected response format: {data}") from exc
+
+    if not text:
+        raise RuntimeError(f"DeepSeek returned an empty response for model {model}")
     return text
 
 
@@ -1420,6 +1518,10 @@ def generate_text(
 ) -> str:
     if is_gemini_model(model):
         return gemini_generate(model, prompt, timeout=timeout, temperature=temperature)
+    if is_deepseek_model(model):
+        return deepseek_generate(
+            model, prompt, timeout=timeout, num_predict=num_predict, temperature=temperature
+        )
     return ollama_generate(
         model,
         prompt,
